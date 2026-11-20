@@ -14,13 +14,13 @@
 - **不可变派生**：提供 `With`、`WithContext`、`WithCallerSkip` 不可变派生能力，无状态污染。
 - **高并发零锁**：全局默认 Logger 使用 `atomic.Pointer` 无锁原子读取，消除高并发场景下的读写锁竞争。
 - **精确行号定位**：彻底修复调用栈跳跃，无论是全局方法还是 Context 派生实例均精准定位到实际代码行。
-- **Context 透传**：标准 `trace_id` / `request_id` 链路追踪透传。
+- **Context 透传**：标准 `trace_id` / `request_id` / `span_id` 链路追踪与任意结构化业务标签透明透传。
 - **动态分级与采样**：运行时动态调整日志级别；高流量场景支持基于时间窗口的请求采样防打爆。
 
 ## 安装
 
 ```bash
-go get github.com/treeforest/golog/v2@v2.0.0
+go get github.com/treeforest/golog/v2@v2.2.0
 ```
 
 ## 快速开始
@@ -99,6 +99,22 @@ golog.InfowCtx(ctx, "业务处理完毕", "status", "success")
 | `Brief` | `bool` | `false` | 简洁模式（仅保留时间和消息正文） |
 | `StackTraceLevel` | `golog.Level` | `ErrorLevel` | 记录堆栈跟踪的最低日志级别 |
 | `Sampling` | `SamplingConfig` | 关闭 | 日志采样频率控制 |
+
+### 日志采样配置示例
+
+在高吞吐或流量突发场景下，可通过采样配置防止日志打满磁盘或压垮下游收集组件：
+
+```go
+cfg := golog.NewConfig(
+    golog.WithPath("./logs/sampled.log"),
+    golog.WithLogInFile(true),
+    golog.WithSampling(golog.SamplingConfig{
+        Enabled:    true,
+        Initial:    100, // 每秒前 100 条相同级别和消息的日志全量打印
+        Thereafter: 100, // 超出后每 100 条仅打印 1 条
+    }),
+)
+```
 
 ## 运行示例
 
