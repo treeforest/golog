@@ -637,3 +637,325 @@ func TestGlobalAndContextFuncs(t *testing.T) {
 	_ = MustNewLogger(&Config{}) // 默认配置正常创建
 	_, _ = NewLogger(nil)
 }
+
+func TestMessageTransformChainAndMultiSink(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "i18n.log")
+	var extra bytes.Buffer
+
+	cfg := NewConfig(
+		WithPath(logPath),
+		WithLogInFile(true),
+		WithLogInConsole(false),
+		WithJSONFormat(true),
+		WithMessageTransform(func(msg string) string {
+			if msg == "user.login" {
+				return "用户登录"
+			}
+			return msg
+		}),
+		WithMessageTransform(func(msg string) string {
+			return "[i18n] " + msg
+		}),
+	)
+
+	l, err := NewLogger(cfg, &extra)
+	require.NoError(t, err)
+	defer func() { _ = l.Close() }()
+
+	l.Infow("user.login", "uid", 42)
+	l.With("mod", "auth").Infof("hi %s", "bob")
+	ctx := ContextWithLogger(context.Background(), l)
+	ctx = ContextWithTrace(ctx, "tr-i18n", "req-i18n")
+	InfowCtx(ctx, "user.login", "step", 2)
+
+	require.NoError(t, l.Sync())
+
+	fileContent := string(readLogFile(t, logPath))
+	extraContent := extra.String()
+	for _, out := range []string{fileContent, extraContent} {
+		assert.Contains(t, out, `"[i18n] 用户登录"`)
+		assert.Contains(t, out, `"[i18n] hi bob"`)
+		assert.Contains(t, out, `"trace_id":"tr-i18n"`)
+	}
+}
+
+func TestMessageTransformRespectsSampling(t *testing.T) {
+	var buf bytes.Buffer
+	var calls int
+
+	cfg := NewConfig(
+		WithLogInConsole(false),
+		WithLogInFile(false),
+		WithSampling(SamplingConfig{
+			Enabled:    true,
+			Initial:    2,
+			Thereafter: 100,
+		}),
+		WithMessageTransform(func(msg string) string {
+			calls++
+			return "tx:" + msg
+		}),
+	)
+
+	l := MustNewLogger(cfg, &buf)
+	defer func() { _ = l.Close() }()
+
+	for range 10 {
+		l.Info("same message")
+	}
+	assert.Equal(t, 2, calls, "被采样丢弃的日志不应执行 MessageTransform")
+	assert.Equal(t, 2, strings.Count(buf.String(), "tx:same message"))
+}
+
+func TestEntryTransformRedactionAndAudit(t *testing.T) {
+	var buf bytes.Buffer
+	var auditCount int
+	var seenLogger string
+
+	cfg := NewConfig(
+		WithModule("auth"),
+		WithLogInConsole(false),
+		WithLogInFile(false),
+		WithJSONFormat(true),
+		WithEntryTransform(func(entry *LogEntry) {
+			auditCount++
+			seenLogger = entry.LoggerName
+			for i := range entry.Fields {
+				if entry.Fields[i].Key == "password" || entry.Fields[i].Key == "token" {
+					entry.Fields[i].Value = "***"
+				}
+			}
+		}),
+	)
+
+	l := MustNewLogger(cfg, &buf)
+	defer func() { _ = l.Close() }()
+
+	sub := l.With("token", "secret-tok", "uid", 7)
+	assert.Equal(t, 0, auditCount, "With 派生阶段不应提前触发 EntryTransform")
+
+	ctx := ContextWithFields(context.Background(), "tenant", "t1", "password", "p-ctx")
+	sub.WithContext(ctx).Infow("login attempt", "password", "p-call", "ok", true)
+
+	assert.Equal(t, 1, auditCount)
+	assert.Equal(t, "auth", seenLogger)
+	out := buf.String()
+	assert.NotContains(t, out, "secret-tok")
+	assert.NotContains(t, out, "p-ctx")
+	assert.NotContains(t, out, "p-call")
+	assert.Contains(t, out, `"token":"***"`)
+	assert.Contains(t, out, `"password":"***"`)
+	assert.Contains(t, out, `"uid":7`)
+	assert.Contains(t, out, `"tenant":"t1"`)
+	assert.Contains(t, out, `"ok":true`)
+}
+
+type testDecorator struct {
+	Logger
+	prefix string
+	closed *int
+}
+
+func newTestDecorator(inner Logger, prefix string, closed *int) *testDecorator {
+	return &testDecorator{
+		Logger: inner.WithCallerSkip(1),
+		prefix: prefix,
+		closed: closed,
+	}
+}
+
+func (d *testDecorator) Info(args ...any) {
+	d.Logger.Info(append([]any{d.prefix}, args...)...)
+}
+
+func (d *testDecorator) Infow(msg string, keysAndValues ...any) {
+	d.Logger.Infow(d.prefix+msg, keysAndValues...)
+}
+
+func (d *testDecorator) With(keysAndValues ...any) Logger {
+	return &testDecorator{Logger: d.Logger.With(keysAndValues...), prefix: d.prefix, closed: d.closed}
+}
+
+func (d *testDecorator) WithContext(ctx context.Context) Logger {
+	return &testDecorator{Logger: d.Logger.WithContext(ctx), prefix: d.prefix, closed: d.closed}
+}
+
+func (d *testDecorator) WithCallerSkip(skip int) Logger {
+	return &testDecorator{Logger: d.Logger.WithCallerSkip(skip), prefix: d.prefix, closed: d.closed}
+}
+
+func (d *testDecorator) Close() error {
+	if d.closed != nil {
+		*d.closed++
+	}
+	return d.Logger.Close()
+}
+
+func TestCustomLoggerDecoratorWithDefaultAndContext(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "decorator.log")
+	var buf bytes.Buffer
+
+	base, err := NewLogger(NewConfig(
+		WithPath(logPath),
+		WithLogInFile(true),
+		WithLogInConsole(false),
+		WithJSONFormat(true),
+		WithShowLine(true),
+	), &buf)
+	require.NoError(t, err)
+	defer func() { _ = base.Close() }()
+
+	var closedCount int
+	dec := newTestDecorator(base, "[DEC] ", &closedCount)
+
+	require.NotPanics(t, func() {
+		SetDefaultLogger(dec)
+	})
+
+	_, _, infoLine, _ := runtime.Caller(0)
+	Infow("hello global", "k", "v") // infoLine + 1
+	infoLine++
+
+	ctx := ContextWithTrace(context.Background(), "tr-dec", "req-dec")
+	ctx = ContextWithFields(ctx, "tenant_id", "vip")
+	_, _, ctxLine, _ := runtime.Caller(0)
+	InfowCtx(ctx, "hello ctx", "ok", true) // ctxLine + 1
+	ctxLine++
+
+	fromCtx := LoggerFromContext(ctx)
+	_, _, fromCtxLine, _ := runtime.Caller(0)
+	fromCtx.Infow("from ctx") // fromCtxLine + 1
+	fromCtxLine++
+
+	out := buf.String()
+	assert.Contains(t, out, `"[DEC] hello global"`)
+	assert.Contains(t, out, fmt.Sprintf("logger_test.go:%d", infoLine))
+	assert.Contains(t, out, `"[DEC] hello ctx"`)
+	assert.Contains(t, out, fmt.Sprintf("logger_test.go:%d", ctxLine))
+	assert.Contains(t, out, `"trace_id":"tr-dec"`)
+	assert.Contains(t, out, `"tenant_id":"vip"`)
+	assert.Contains(t, out, `"[DEC] from ctx"`)
+	assert.Contains(t, out, fmt.Sprintf("logger_test.go:%d", fromCtxLine))
+
+	require.NoError(t, Close())
+	assert.GreaterOrEqual(t, closedCount, 1)
+}
+
+func TestCustomLoggerDecoratorCloseReleasesWriter(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "decorator_close.log")
+
+	base, err := NewLogger(NewConfig(
+		WithPath(logPath),
+		WithLogInFile(true),
+		WithLogInConsole(false),
+	))
+	require.NoError(t, err)
+
+	dec := &testDecorator{Logger: base, prefix: "[DEC] "}
+	SetDefaultLogger(dec)
+	Infow("hello close")
+
+	require.NoError(t, Close())
+	abs, err := filepath.Abs(logPath)
+	require.NoError(t, err)
+	assert.False(t, isWriterRegistered(abs), "Close 后底层 rotatingWriter 应已释放")
+}
+
+func TestSetDefaultLoggerNilPanics(t *testing.T) {
+	assert.Panics(t, func() {
+		SetDefaultLogger(nil)
+	})
+}
+
+func TestContextHotPathDoesNotLeakRotWriter(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "ctx_noleak.log")
+
+	l, err := NewLogger(NewConfig(
+		WithPath(logPath),
+		WithLogInFile(true),
+		WithLogInConsole(false),
+		WithJSONFormat(true),
+	))
+	require.NoError(t, err)
+	SetDefaultLogger(l)
+
+	ctx := ContextWithTrace(context.Background(), "tr-leak", "req-leak")
+	ctx = ContextWithFields(ctx, "env", "prod")
+	for i := range 5 {
+		InfoCtx(ctx, "line", i)
+		InfofCtx(ctx, "fmt-%d", i)
+		InfowCtx(ctx, "struct", "i", i)
+	}
+
+	require.NoError(t, Close())
+	abs, err := filepath.Abs(logPath)
+	require.NoError(t, err)
+	assert.False(t, isWriterRegistered(abs), "*Ctx 热路径不应泄漏 rotWriter 引用计数")
+}
+
+func TestEndToEndI18nRedactionAndLifecycle(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "e2e.log")
+
+	dict := map[string]string{
+		"order.created": "订单已创建",
+		"order.paid":    "订单支付成功",
+	}
+
+	cfg := NewConfig(
+		WithModule("shop"),
+		WithComponent("checkout"),
+		WithPath(logPath),
+		WithLogInFile(true),
+		WithLogInConsole(false),
+		WithJSONFormat(true),
+		WithMessageTransform(func(msg string) string {
+			if translated, ok := dict[msg]; ok {
+				return translated
+			}
+			return msg
+		}),
+		WithEntryTransform(func(entry *LogEntry) {
+			for i := range entry.Fields {
+				if entry.Fields[i].Key == "card_no" {
+					entry.Fields[i].Value = "****"
+				}
+			}
+		}),
+	)
+
+	SetDefaultLogger(MustNewLogger(cfg))
+
+	Infow("order.created", "order_id", "ORD-1", "card_no", "622202123456")
+
+	ctx := ContextWithTrace(context.Background(), "tr-e2e", "req-e2e", "sp-e2e")
+	ctx = ContextWithFields(ctx, "tenant", "t-vip")
+	InfowCtx(ctx, "order.paid", "amount", 99, "card_no", "622202654321")
+
+	sub := LoggerFromContext(ctx).With("channel", "app")
+	sub.Infof("receipt %s", "OK")
+	require.NoError(t, sub.Close())
+
+	require.NoError(t, Sync())
+	require.NoError(t, Close())
+
+	abs, err := filepath.Abs(logPath)
+	require.NoError(t, err)
+	assert.False(t, isWriterRegistered(abs))
+
+	content := string(readLogFile(t, logPath))
+	lines := strings.Split(strings.TrimSpace(content), "\n")
+	require.Len(t, lines, 3)
+	assert.Contains(t, lines[0], `"msg":"订单已创建"`)
+	assert.Contains(t, lines[0], `"card_no":"****"`)
+	assert.NotContains(t, content, "622202")
+	assert.Contains(t, lines[1], `"msg":"订单支付成功"`)
+	assert.Contains(t, lines[1], `"trace_id":"tr-e2e"`)
+	assert.Contains(t, lines[1], `"tenant":"t-vip"`)
+	assert.Contains(t, lines[2], `"msg":"receipt OK"`)
+	assert.Contains(t, lines[2], `"channel":"app"`)
+}

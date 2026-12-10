@@ -1,5 +1,7 @@
 package golog
 
+import "time"
+
 // 日志库内部使用的缺省配置常量
 const (
 	defaultMaxAgeDays         = 30  // 默认日志最长保留天数（单位：天）
@@ -7,6 +9,27 @@ const (
 	defaultSamplingInitial    = 100 // 采样模式下：每秒前 N 条日志全量记录
 	defaultSamplingThereafter = 100 // 采样模式下：超出阈值后每 M 条记录 1 条
 )
+
+// MessageTransform 定义日志正文消息变换函数，可用于多语言翻译或正文脱敏。
+type MessageTransform func(msg string) string
+
+// Field 表示结构化日志中的单个键值对字段。
+type Field struct {
+	Key   string
+	Value any
+}
+
+// LogEntry 表示单条待写出日志的结构化视图，供 EntryTransform 进行脱敏、变换或审计。
+type LogEntry struct {
+	Level      Level
+	Time       time.Time
+	LoggerName string
+	Message    string
+	Fields     []Field
+}
+
+// EntryTransform 定义结构化日志条目变换/观察函数，在编码写出前调用。
+type EntryTransform func(entry *LogEntry)
 
 // SamplingConfig 定义高流量场景下的日志采样控制策略。
 type SamplingConfig struct {
@@ -17,23 +40,25 @@ type SamplingConfig struct {
 
 // Config 定义创建 Logger 所需的完整配置选项。
 type Config struct {
-	Module          string         // 模块名称（输出时标识来源系统或模块）
-	Component       string         // 组件名称（输出时以 @component 格式展示）
-	Path            string         // 日志文件存储路径（如：./logs/app.log，LogInFile=true 时必填）
-	Level           Level          // 最低输出日志级别（DebugLevel/InfoLevel/WarnLevel/ErrorLevel/FatalLevel）
-	MaxAgeDays      int            // 旧日志文件最长保留天数（超过该天数的文件将被自动清理）
-	MaxBackups      int            // 最多保留的旧日志备份文件个数（0 表示不限制数量，仅按 MaxAgeDays 清理）
-	RotationSizeMB  int64          // 单个日志文件按大小滚动的触发阈值（单位：MB）
-	Compress        bool           // 是否对滚动生成的旧日志文件进行 gzip 压缩
-	JSONFormat      bool           // 是否以 JSON 结构化格式输出日志
-	UseUTC          bool           // JSON 格式下的时间戳是否转换为 UTC 时区（RFC3339Nano）
-	ShowLine        bool           // 是否在日志中打印调用者的源码文件名与精确代码行号
-	LogInFile       bool           // 是否将日志持久化写入到文件
-	LogInConsole    bool           // 是否将日志同步输出到终端控制台（stderr）
-	ShowColor       bool           // 控制台输出时是否对日志级别字段启用 ANSI 彩色渲染（不影响文件）
-	Brief           bool           // 是否启用极简模式（隐藏模块、组件、级别和调用行号，仅保留时间和正文）
-	StackTraceLevel Level          // 当日志级别大于或等于该级别时自动追加调用堆栈跟踪（默认 ErrorLevel）
-	Sampling        SamplingConfig // 高并发高流量场景下的日志采样配置
+	Module            string             // 模块名称（输出时标识来源系统或模块）
+	Component         string             // 组件名称（输出时以 @component 格式展示）
+	Path              string             // 日志文件存储路径（如：./logs/app.log，LogInFile=true 时必填）
+	Level             Level              // 最低输出日志级别（DebugLevel/InfoLevel/WarnLevel/ErrorLevel/FatalLevel）
+	MaxAgeDays        int                // 旧日志文件最长保留天数（超过该天数的文件将被自动清理）
+	MaxBackups        int                // 最多保留的旧日志备份文件个数（0 表示不限制数量，仅按 MaxAgeDays 清理）
+	RotationSizeMB    int64              // 单个日志文件按大小滚动的触发阈值（单位：MB）
+	Compress          bool               // 是否对滚动生成的旧日志文件进行 gzip 压缩
+	JSONFormat        bool               // 是否以 JSON 结构化格式输出日志
+	UseUTC            bool               // JSON 格式下的时间戳是否转换为 UTC 时区（RFC3339Nano）
+	ShowLine          bool               // 是否在日志中打印调用者的源码文件名与精确代码行号
+	LogInFile         bool               // 是否将日志持久化写入到文件
+	LogInConsole      bool               // 是否将日志同步输出到终端控制台（stderr）
+	ShowColor         bool               // 控制台输出时是否对日志级别字段启用 ANSI 彩色渲染（不影响文件）
+	Brief             bool               // 是否启用极简模式（隐藏模块、组件、级别和调用行号，仅保留时间和正文）
+	StackTraceLevel   Level              // 当日志级别大于或等于该级别时自动追加调用堆栈跟踪（默认 ErrorLevel）
+	Sampling          SamplingConfig     // 高并发高流量场景下的日志采样配置
+	MessageTransforms []MessageTransform // 日志正文消息变换钩子列表（按顺序链式执行）
+	EntryTransforms   []EntryTransform   // 日志条目变换/脱敏/审计钩子列表（按顺序链式执行）
 }
 
 // defaultConfig 返回日志库的默认基础配置。
@@ -187,5 +212,27 @@ func WithStackTraceLevel(level Level) Option {
 func WithSampling(s SamplingConfig) Option {
 	return func(c *Config) {
 		c.Sampling = s
+	}
+}
+
+// WithMessageTransform 追加日志正文消息变换钩子（忽略 nil），按添加顺序链式执行。
+func WithMessageTransform(fns ...MessageTransform) Option {
+	return func(c *Config) {
+		for _, fn := range fns {
+			if fn != nil {
+				c.MessageTransforms = append(c.MessageTransforms, fn)
+			}
+		}
+	}
+}
+
+// WithEntryTransform 追加结构化日志条目变换/审计钩子（忽略 nil），按添加顺序链式执行。
+func WithEntryTransform(fns ...EntryTransform) Option {
+	return func(c *Config) {
+		for _, fn := range fns {
+			if fn != nil {
+				c.EntryTransforms = append(c.EntryTransforms, fn)
+			}
+		}
 	}
 }

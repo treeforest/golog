@@ -70,6 +70,24 @@ func (l Level) Enabled(minLevel Level) bool {
 	return l >= minLevel && l < invalidLevel
 }
 
+// levelFromZap 将 zapcore.Level 映射为对应的 golog.Level。
+func levelFromZap(lvl zapcore.Level) Level {
+	switch lvl {
+	case zapcore.DebugLevel:
+		return DebugLevel
+	case zapcore.InfoLevel:
+		return InfoLevel
+	case zapcore.WarnLevel:
+		return WarnLevel
+	case zapcore.ErrorLevel, zapcore.DPanicLevel, zapcore.PanicLevel:
+		return ErrorLevel
+	case zapcore.FatalLevel:
+		return FatalLevel
+	default:
+		return InfoLevel
+	}
+}
+
 // ParseLevel 将字符串形式的日志级别（大小写不敏感，支持前后空格）解析为 Level 枚举。
 // 若输入不属于合法级别，返回 InfoLevel 及对应错误。
 func ParseLevel(s string) (Level, error) {

@@ -29,6 +29,9 @@ func TestConfigOptions(t *testing.T) {
 			Initial:    50,
 			Thereafter: 50,
 		}),
+		WithMessageTransform(nil, func(s string) string { return s }),
+		WithMessageTransform(func(s string) string { return s + "!" }),
+		WithEntryTransform(nil, func(e *LogEntry) {}),
 	)
 
 	assert.Equal(t, "auth", cfg.Module)
@@ -50,4 +53,6 @@ func TestConfigOptions(t *testing.T) {
 	assert.True(t, cfg.Sampling.Enabled)
 	assert.Equal(t, 50, cfg.Sampling.Initial)
 	assert.Equal(t, 50, cfg.Sampling.Thereafter)
+	assert.Len(t, cfg.MessageTransforms, 2)
+	assert.Len(t, cfg.EntryTransforms, 1)
 }

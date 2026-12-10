@@ -3,12 +3,26 @@ package golog
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"go.uber.org/zap"
 )
 
 type ctxKey struct{}       // context 中存储 Logger 实例的键类型
-type ctxFieldsKey struct{} // context 中存储全链路字段切片（[]zap.Field）的键类型
+type ctxFieldsKey struct{} // context 中存储全链路字段容器（*ctxFields）的键类型
+
+type ctxFields struct {
+	raw      []any
+	once     sync.Once
+	zapCache []zap.Field
+}
+
+func (cf *ctxFields) zapFields() []zap.Field {
+	cf.once.Do(func() {
+		cf.zapCache = toZapFields(cf.raw...)
+	})
+	return cf.zapCache
+}
 
 // ContextWithLogger 将指定的 Logger 实例绑定并存储到 context.Context 中返回。
 func ContextWithLogger(ctx context.Context, l Logger) context.Context {
@@ -48,14 +62,15 @@ func ContextWithFields(ctx context.Context, keysAndValues ...any) context.Contex
 	if len(keysAndValues) == 0 {
 		return ctx
 	}
-	newFields := toZapFields(keysAndValues...)
-	if existing, ok := ctx.Value(ctxFieldsKey{}).([]zap.Field); ok && len(existing) > 0 {
-		merged := make([]zap.Field, len(existing)+len(newFields))
-		copy(merged, existing)
-		copy(merged[len(existing):], newFields)
-		return context.WithValue(ctx, ctxFieldsKey{}, merged)
+	if existing, ok := ctx.Value(ctxFieldsKey{}).(*ctxFields); ok && len(existing.raw) > 0 {
+		merged := make([]any, len(existing.raw)+len(keysAndValues))
+		copy(merged, existing.raw)
+		copy(merged[len(existing.raw):], keysAndValues)
+		return context.WithValue(ctx, ctxFieldsKey{}, &ctxFields{raw: merged})
 	}
-	return context.WithValue(ctx, ctxFieldsKey{}, newFields)
+	copied := make([]any, len(keysAndValues))
+	copy(copied, keysAndValues)
+	return context.WithValue(ctx, ctxFieldsKey{}, &ctxFields{raw: copied})
 }
 
 // toZapFields 将成对出现的键值切片转换为 []zap.Field。
@@ -90,41 +105,83 @@ func LoggerFromContext(ctx context.Context) Logger {
 		return getDefault()
 	}
 	if l, ok := ctx.Value(ctxKey{}).(Logger); ok && l != nil {
-		return withContextFields(l, ctx)
+		return withContextFields(l, ctx, false)
 	}
-	return withContextFields(getDefault(), ctx)
+	return withContextFields(getDefault(), ctx, false)
 }
 
 // withContextFields 从 context 中提取链路追踪与业务字段，并派生绑定了字段的独立 Logger 副本。
-func withContextFields(l Logger, ctx context.Context) Logger {
-	cl, ok := l.(*coreLogger)
-	if !ok {
+// acquireWriter 为 true 时递增 rotWriter 引用计数（用于显式 WithContext 派生）；
+// LoggerFromContext 作为请求级临时入口使用时不额外持有引用计数，避免链式调用后未逐个 Close 导致泄漏。
+func withContextFields(l Logger, ctx context.Context, acquireWriter bool) Logger {
+	if ctx == nil || l == nil {
 		return l
 	}
-	fields, ok := ctx.Value(ctxFieldsKey{}).([]zap.Field)
-	if !ok || len(fields) == 0 {
+	cf, ok := ctx.Value(ctxFieldsKey{}).(*ctxFields)
+	if !ok || len(cf.raw) == 0 {
 		return l
 	}
-	zl := cl.zapLogger.With(fields...)
-	rw := cl.rotWriter
-	if rw != nil {
-		rw.acquire()
+	if cl, isCore := l.(*coreLogger); isCore {
+		cl.mu.Lock()
+		zl := cl.zapLogger
+		rw := cl.rotWriter
+		al := cl.atomicLevel
+		cl.mu.Unlock()
+
+		zl = zl.With(cf.zapFields()...)
+		if acquireWriter && rw != nil {
+			rw.acquire()
+		} else {
+			rw = nil
+		}
+		return &coreLogger{
+			SugaredLogger: zl.Sugar(),
+			zapLogger:     zl,
+			atomicLevel:   al,
+			rotWriter:     rw,
+		}
 	}
-	return &coreLogger{
-		SugaredLogger: zl.Sugar(),
-		zapLogger:     zl,
-		atomicLevel:   cl.atomicLevel,
-		rotWriter:     rw,
-	}
+	return l.With(cf.raw...)
 }
 
-// getContextLoggerWithSkip 获取适用于包级全局 *Ctx 系列函数的 SugaredLogger（增加了 1 层 caller skip 保证行号精准）。
-func getContextLoggerWithSkip(ctx context.Context) *zap.SugaredLogger {
-	l := LoggerFromContext(ctx)
-	if cl, ok := l.(*coreLogger); ok {
-		return cl.zapLogger.WithOptions(zap.AddCallerSkip(1)).Sugar()
+// getContextLoggerWithSkip 获取适用于包级全局 *Ctx 系列函数的 Logger（增加了 1 层 caller skip 保证行号精准）。
+// 对 *coreLogger 走零引用计数泄漏的快速路径；对自定义 Logger 走接口派生。
+func getContextLoggerWithSkip(ctx context.Context) Logger {
+	var base Logger
+	if ctx != nil {
+		if l, ok := ctx.Value(ctxKey{}).(Logger); ok && l != nil {
+			base = l
+		}
 	}
-	return l.(*coreLogger).SugaredLogger
+	if base == nil {
+		base = getDefault()
+	}
+
+	if cl, ok := base.(*coreLogger); ok {
+		cl.mu.Lock()
+		zl := cl.zapLogger
+		al := cl.atomicLevel
+		cl.mu.Unlock()
+
+		if ctx != nil {
+			if cf, hasFields := ctx.Value(ctxFieldsKey{}).(*ctxFields); hasFields && len(cf.raw) > 0 {
+				zl = zl.With(cf.zapFields()...)
+			}
+		}
+		zl = zl.WithOptions(zap.AddCallerSkip(1))
+		return &coreLogger{
+			SugaredLogger: zl.Sugar(),
+			zapLogger:     zl,
+			atomicLevel:   al,
+			rotWriter:     nil, // 临时调用路径不持有 rotWriter 引用，避免 *Ctx 泄漏句柄
+		}
+	}
+
+	derived := withContextFields(base, ctx, false)
+	if skipped := derived.WithCallerSkip(1); skipped != nil {
+		return skipped
+	}
+	return derived
 }
 
 // DebugCtx 从 context 中解析 Logger 与全链路追踪标识，记录 DEBUG 级别日志。

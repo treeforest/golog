@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"reflect"
 	"sync"
 	"sync/atomic"
 
@@ -16,6 +17,11 @@ import (
 // 涵盖普通输出、格式化输出（f 系列）与结构化键值输出（w 系列），
 // 同时提供流式不可变派生（With / WithContext / WithCallerSkip）与生命周期管理方法。
 // 该接口的所有实现必须保证并发安全（Concurrency Safe）。
+//
+// 扩展契约：
+//   - 若仅需修改日志正文或对结构化字段脱敏/审计，优先使用 Config 中的 MessageTransform 与 EntryTransform；
+//   - 若需自定义装饰器包装 Logger，With / WithContext / WithCallerSkip 必须返回重新包装的不可变新实例，
+//     并正确透传 Sync() 与幂等 Close() 生命周期。
 type Logger interface {
 	// Debug 使用默认参数列表记录 DEBUG 级别的日志。
 	Debug(args ...any)
@@ -137,7 +143,7 @@ func (l *coreLogger) With(keysAndValues ...any) Logger {
 
 // WithContext 返回绑定了上下文链路字段（trace_id / request_id 等）的独立 Logger 副本。
 func (l *coreLogger) WithContext(ctx context.Context) Logger {
-	return withContextFields(l, ctx)
+	return withContextFields(l, ctx, true)
 }
 
 // Sync 执行日志缓冲区刷盘。
@@ -160,48 +166,108 @@ func (l *coreLogger) Close() error {
 	return err
 }
 
+type defaultLoggerHolder struct {
+	base     Logger // 原始默认 Logger 实例
+	pkg      Logger // 预派生的 WithCallerSkip(1) 实例，供包级全局函数直接调用
+	closePkg bool   // pkg 为独立派生自定义包装器时需协同释放
+}
+
+func (h *defaultLoggerHolder) close() error {
+	if h == nil {
+		return nil
+	}
+	var err error
+	if h.closePkg && h.pkg != nil {
+		err = h.pkg.Close()
+	}
+	if h.base != nil {
+		if baseErr := h.base.Close(); baseErr != nil && err == nil {
+			err = baseErr
+		}
+	}
+	return err
+}
+
+func newDefaultHolder(l Logger) *defaultLoggerHolder {
+	if cl, ok := l.(*coreLogger); ok {
+		cl.mu.Lock()
+		zl := cl.zapLogger.WithOptions(zap.AddCallerSkip(1))
+		al := cl.atomicLevel
+		cl.mu.Unlock()
+		pkg := &coreLogger{
+			SugaredLogger: zl.Sugar(),
+			zapLogger:     zl,
+			atomicLevel:   al,
+			rotWriter:     nil, // 生命周期由 base 统一管理，避免多余引用计数
+		}
+		return &defaultLoggerHolder{base: cl, pkg: pkg, closePkg: false}
+	}
+	pkg := l.WithCallerSkip(1)
+	if pkg == nil {
+		pkg = l
+	}
+	return &defaultLoggerHolder{
+		base:     l,
+		pkg:      pkg,
+		closePkg: !sameLoggerRef(pkg, l),
+	}
+}
+
+func sameLoggerRef(a, b Logger) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
+}
+
 var (
-	defaultLogger atomic.Pointer[coreLogger] // 全局默认 Logger 指针（原子读写，免锁）
-	defaultOnce   sync.Once                  // 保证全局默认 Logger 仅懒加载初始化一次
+	defaultLogger atomic.Pointer[defaultLoggerHolder] // 全局默认 Logger 容器（原子读写，免锁）
+	defaultOnce   sync.Once                           // 保证全局默认 Logger 仅懒加载初始化一次
 )
 
 // initDefaultLogger 执行全局默认 Logger 的懒加载初始化。
-func initDefaultLogger() *coreLogger {
+func initDefaultLogger() *defaultLoggerHolder {
 	defaultOnce.Do(func() {
 		root := MustNewLogger(defaultConfig())
-		rootCore, ok := root.(*coreLogger)
-		if !ok {
-			panic("golog: internal error: root logger is not *coreLogger")
+		holder := newDefaultHolder(root)
+		if !defaultLogger.CompareAndSwap(nil, holder) {
+			_ = holder.close()
 		}
-		defaultLogger.Store(rootCore)
 	})
 	return defaultLogger.Load()
 }
 
-// getDefault 获取全局默认 Logger 实例（无额外包装，skip=0）。
-func getDefault() *coreLogger {
-	if l := defaultLogger.Load(); l != nil {
-		return l
+func getDefaultHolder() *defaultLoggerHolder {
+	if h := defaultLogger.Load(); h != nil {
+		return h
 	}
 	return initDefaultLogger()
 }
 
-// getPackageLogger 获取专门适配包级全局函数（如 golog.Info）的 SugaredLogger（内建 AddCallerSkip(1)）。
-func getPackageLogger() *zap.SugaredLogger {
-	base := getDefault()
-	return base.zapLogger.WithOptions(zap.AddCallerSkip(1)).Sugar()
+// getDefault 获取全局默认 Logger 实例（无额外包装，skip=0）。
+func getDefault() Logger {
+	return getDefaultHolder().base
 }
 
-// SetDefaultLogger 设置全局默认 Logger。替换前将自动关闭并安全释放旧的全局默认 Logger。
+// getPackageLogger 获取专门适配包级全局函数（如 golog.Info）的 Logger（内建 WithCallerSkip(1)）。
+func getPackageLogger() Logger {
+	return getDefaultHolder().pkg
+}
+
+// SetDefaultLogger 设置全局默认 Logger（支持任意并发安全的 Logger 实现）。
+// 替换前将自动关闭并安全释放旧的全局默认 Logger。
 func SetDefaultLogger(logger Logger) {
-	newCore, ok := logger.(*coreLogger)
-	if !ok {
-		panic("golog: SetDefaultLogger requires *coreLogger implementation")
+	if logger == nil {
+		panic("golog: SetDefaultLogger requires non-nil Logger")
 	}
 
-	prev := defaultLogger.Swap(newCore)
+	prev := defaultLogger.Swap(newDefaultHolder(logger))
 	if prev != nil {
-		if err := prev.Close(); err != nil {
+		if err := prev.close(); err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "golog: close previous default logger: %v\n", err)
 		}
 	}
@@ -299,9 +365,9 @@ func Sync() error {
 
 // Close 关闭全局默认 Logger，执行最终刷盘并安全释放底层文件句柄。
 func Close() error {
-	l := defaultLogger.Load()
-	if l == nil {
+	h := defaultLogger.Load()
+	if h == nil {
 		return nil
 	}
-	return l.Close()
+	return h.close()
 }

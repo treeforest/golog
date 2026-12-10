@@ -52,6 +52,17 @@
 //	// 方式 B：使用全局 Context 便捷函数
 //	golog.InfowCtx(ctx, "处理请求", "status", 200)
 //
+// # 扩展机制与契约
+//
+// 1. 多语言翻译、正文/字段脱敏与审计观察，优先通过配置选项 [WithMessageTransform] 与
+// [WithEntryTransform] 接入（运行在采样之后、编码之前，统一覆盖文件、控制台与额外 io.Writer，
+// 并保留内置轮转与 Close 生命周期）。
+//
+// 2. 若需实现或包装自定义 [Logger] 装饰器（如接入 SetDefaultLogger 或 ContextWithLogger）：
+// With、WithContext 与 WithCallerSkip 必须返回重新包装的不可变新实例，并正确透传
+// Sync() 与幂等 Close() 生命周期。注意：在高频 *Ctx 热路径下，转发 With/WithCallerSkip
+// 会产生临时派生开销，因此横切能力仍建议优先使用 Config 钩子。
+//
 // # 并发安全与优雅退出
 //
 // 所有导出的 Logger 实例以及包级全局函数均为并发安全（Goroutine-safe），可以在任意并发环境下调用。

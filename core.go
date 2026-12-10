@@ -114,6 +114,7 @@ func newZapLogger(logConfig *Config, level zap.AtomicLevel, writer ...io.Writer)
 	} else {
 		core = zapcore.NewTee(cores...)
 	}
+	core = wrapTransforms(logConfig, core)
 	// 采样包装在 Tee 核心外层，确保所有输出目标采样的记录保持一致
 	core = wrapSampling(logConfig, core)
 

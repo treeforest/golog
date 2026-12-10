@@ -99,6 +99,8 @@ golog.InfowCtx(ctx, "业务处理完毕", "status", "success")
 | `Brief` | `bool` | `false` | 简洁模式（仅保留时间和消息正文） |
 | `StackTraceLevel` | `golog.Level` | `ErrorLevel` | 记录堆栈跟踪的最低日志级别 |
 | `Sampling` | `SamplingConfig` | 关闭 | 日志采样频率控制 |
+| `MessageTransforms` | `[]MessageTransform` | `nil` | 日志正文消息变换钩子列表（`WithMessageTransform`） |
+| `EntryTransforms` | `[]EntryTransform` | `nil` | 日志条目变换/脱敏/审计钩子列表（`WithEntryTransform`） |
 
 ### 日志采样配置示例
 
@@ -115,6 +117,42 @@ cfg := golog.NewConfig(
     }),
 )
 ```
+
+## 扩展机制与契约
+
+### 1. 官方钩子：多语言翻译、脱敏与审计（推荐）
+
+需要修改日志正文（如多语言 key 翻译）或对结构化字段脱敏、审计统计时，**优先使用 `WithMessageTransform` 与 `WithEntryTransform`**，无需外包 `Logger`：
+
+- 钩子运行在 **采样之后、编码之前**，统一覆盖 `Info` / `Infof` / `Infow` / `*Ctx` / `With` 以及文件、控制台、额外 `io.Writer` 全部分流目标，同时完整保留内置轮转与 `Close()` 生命周期。
+- `MessageTransform` 在 `Infof` 格式化之后作用于 `entry.Message`；若需基于固定文案 key 做字典翻译，推荐使用结构化调用（如 `golog.Infow("order.paid", "order_id", id)`）。
+
+```go
+cfg := golog.NewConfig(
+    golog.WithJSONFormat(true),
+    golog.WithMessageTransform(func(msg string) string {
+        if msg == "user.login" {
+            return "用户登录"
+        }
+        return msg
+    }),
+    golog.WithEntryTransform(func(entry *golog.LogEntry) {
+        for i := range entry.Fields {
+            if entry.Fields[i].Key == "password" {
+                entry.Fields[i].Value = "***"
+            }
+        }
+    }),
+)
+```
+
+### 2. 自定义 `Logger` 装饰器契约
+
+`SetDefaultLogger` 与 `ContextWithLogger` / `LoggerFromContext` 均支持任意并发安全的 `Logger` 接口实现。编写自定义装饰器时需遵守以下契约：
+
+1. **不可变派生不脱落**：`With`、`WithContext`、`WithCallerSkip` 必须返回重新包装的新实例，避免穿透回内层 `*coreLogger`。
+2. **精准行号透传**：包级全局函数与 `*Ctx` 函数依赖 `WithCallerSkip(1)` 校准调用栈。
+3. **生命周期管理**：正确透传 `Sync()` 与幂等 `Close()`；若内层持有 `*coreLogger` 文件写入器，高频 `*Ctx` 路径转发 `With` / `WithCallerSkip` 会产生临时派生开销，因此横切能力建议优先使用配置钩子。
 
 ## 运行示例
 
